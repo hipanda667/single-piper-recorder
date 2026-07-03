@@ -86,7 +86,97 @@ class CameraBase:
     def release(self): ...
 
 
+class FFmpegCamera(CameraBase):
+    """UVC camera via ffmpeg pipe (more robust than OpenCV V4L2 on some cameras)."""
+    def __init__(self, index: int, width: int, height: int, label: str = ""):
+        self.label = label or f"Camera {index}"
+        self._index = index
+        self._width = width
+        self._height = height
+        self._proc = None
+        self._start()
+
+    def _start(self):
+        # Start ffmpeg process that outputs MJPEG frames as a pipe
+        cmd = [
+            "ffmpeg",
+            "-f", "v4l2",
+            "-input_format", "mjpeg",
+            "-video_size", f"{self._width}x{self._height}",
+            "-i", f"/dev/video{self._index}",
+            "-f", "image2pipe",
+            "-vcodec", "mjpeg",
+            "-qscale:v", "5",
+            "-",
+        ]
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        # Read one frame to confirm camera works
+        frame = self._read_frame_raw()
+        if frame is None:
+            self._proc.kill()
+            self._proc.wait()
+            raise RuntimeError(
+                f"Camera index {self._index} opened via ffmpeg but returned no frame"
+            )
+        self._h, self._w = frame.shape[:2]
+        print(f"  {self.label}: {self._w}x{self._h} OK (ffmpeg)")
+
+    def _read_frame_raw(self) -> np.ndarray | None:
+        """Read one MJPEG frame from the ffmpeg pipe."""
+        if self._proc is None or self._proc.stdout is None:
+            return None
+        # MJPEG over pipe: read 4-byte size header + data
+        # ffmpeg image2pipe outputs each JPEG as a continuous stream.
+        # We need to detect frame boundaries. Simplest: read until we find
+        # the JPEG SOI marker 0xFF 0xD8 and EOI marker 0xFF 0xD9.
+        buf = b""
+        # Wait for SOI
+        while True:
+            ch = self._proc.stdout.read(1)
+            if not ch:
+                return None
+            buf += ch
+            if buf.endswith(b"\xff\xd8"):
+                buf = buf[-2:]
+                break
+        # Read until EOI
+        while True:
+            ch = self._proc.stdout.read(1)
+            if not ch:
+                return None
+            buf += ch
+            if buf.endswith(b"\xff\xd9"):
+                break
+        # Decode JPEG
+        arr = np.frombuffer(buf, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    def read(self) -> np.ndarray | None:
+        try:
+            return self._read_frame_raw()
+        except Exception:
+            return None
+
+    def release(self):
+        if self._proc is not None:
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=2)
+            except Exception:
+                pass
+            self._proc = None
+
+
 class OpenCVCamera(CameraBase):
+    """Standard UVC camera via OpenCV V4L2 (works with many USB cameras)."""
     def __init__(self, index: int, width: int, height: int, label: str = ""):
         self.label = label or f"OpenCV camera {index}"
         self.cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
@@ -96,12 +186,12 @@ class OpenCVCamera(CameraBase):
         self.cap.set(cv2.CAP_PROP_FOURCC, codec)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        # warmup + measure actual fps
         ok, frame = self.cap.read()
         if not ok:
             self.cap.release()
             raise RuntimeError(f"Camera index {index} opened but returned no frame")
         self._h, self._w = frame.shape[:2]
+        print(f"  {self.label}: {self._w}x{self._h} OK (OpenCV)")
 
     def read(self) -> np.ndarray | None:
         ok, bgr = self.cap.read()
@@ -142,6 +232,8 @@ class RealSenseCamera(CameraBase):
 def build_camera(camera_type: str, index: int, width: int, height: int, label: str = "") -> CameraBase:
     if camera_type == "realsense":
         return RealSenseCamera(width, height, label)
+    elif camera_type == "ffmpeg":
+        return FFmpegCamera(index, width, height, label)
     return OpenCVCamera(index, width, height, label)
 
 
@@ -273,7 +365,7 @@ def main() -> int:
 
     # Camera 1 (front)
     parser.add_argument(
-        "--camera-type", default="opencv", choices=["opencv", "realsense"],
+        "--camera-type", default="opencv", choices=["opencv", "realsense", "ffmpeg"],
         help="Camera 1 backend (front)",
     )
     parser.add_argument(
@@ -283,7 +375,7 @@ def main() -> int:
 
     # Camera 2 (top, optional)
     parser.add_argument(
-        "--camera2-type", default=None, choices=["opencv", "realsense", ""],
+        "--camera2-type", default=None, choices=["opencv", "realsense", "ffmpeg", ""],
         help="Camera 2 backend (top). Omit to use single camera.",
     )
     parser.add_argument(
