@@ -240,4 +240,54 @@ def main() -> int:
     parser.add_argument("--num-episodes", type=int, default=3)
     parser.add_argument("--episode-seconds", type=float, default=10.0)
     parser.add_argument("--fps", type=int, default=30)
-    parser.add_a
+    parser.add_argument("--width", type=int, default=640)
+    parser.add_argument("--height", type=int, default=480)
+    args = parser.parse_args()
+
+    root = Path(args.root).expanduser()
+    root.parent.mkdir(parents=True, exist_ok=True)
+
+    print("Connecting to Piper arm...")
+    piper = build_piper(args.can)
+
+    print(f"Opening camera (type={args.camera_type}, index={args.camera})...")
+    camera = open_camera(args.camera_type, args.camera, args.width, args.height, args.fps)
+
+    print("Creating LeRobot dataset...")
+    dataset = create_dataset(args.repo_id, root, args.fps, args.width, args.height)
+
+    print(f"\nRecording {args.num_episodes} episodes ({args.episode_seconds}s each).")
+    print("For each episode: set scene, enter Piper teach mode, then press Enter.")
+
+    try:
+        for episode_idx in range(args.num_episodes):
+            input(
+                f"\nEpisode {episode_idx}: press Enter to start "
+                f"{args.episode_seconds:.1f}s recording..."
+            )
+            frames = record_episode(piper, camera, args.episode_seconds, args.fps)
+            if len(frames) < max(5, args.fps // 2):
+                print(f"Episode {episode_idx} skipped, too few frames: {len(frames)}")
+                continue
+
+            for frame in frames:
+                frame["task"] = args.task
+                dataset.add_frame(frame)
+
+            dataset.save_episode()
+            print(f"Saved episode {episode_idx}: {len(frames)} frames")
+            input("Exit Piper teach mode and reset the scene, then press Enter...")
+    finally:
+        camera.release()
+        try:
+            piper.DisconnectPort()
+        except Exception:
+            pass
+        dataset.finalize()
+
+    print(f"\nDataset saved to: {root}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
