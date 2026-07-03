@@ -9,6 +9,9 @@ Supports dual cameras:
 Camera types:
   opencv      Standard UVC cameras (Dabai DC1, webcams)
   realsense   Intel RealSense D400 series (D455)
+
+Auto-detects actual camera fps and uses it for the dataset, so video
+duration always matches the recording time.
 """
 import argparse
 import math
@@ -84,7 +87,7 @@ class CameraBase:
 
 
 class OpenCVCamera(CameraBase):
-    def __init__(self, index: int, width: int, height: int, fps: int, label: str = ""):
+    def __init__(self, index: int, width: int, height: int, label: str = ""):
         self.label = label or f"OpenCV camera {index}"
         self.cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
         if not self.cap.isOpened():
@@ -93,13 +96,12 @@ class OpenCVCamera(CameraBase):
         self.cap.set(cv2.CAP_PROP_FOURCC, codec)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        self.cap.set(cv2.CAP_PROP_FPS, fps)
+        # warmup + measure actual fps
         ok, frame = self.cap.read()
         if not ok:
             self.cap.release()
             raise RuntimeError(f"Camera index {index} opened but returned no frame")
-        h, w = frame.shape[:2]
-        print(f"  {self.label}: {w}x{h} OK")
+        self._h, self._w = frame.shape[:2]
 
     def read(self) -> np.ndarray | None:
         ok, bgr = self.cap.read()
@@ -112,16 +114,13 @@ class OpenCVCamera(CameraBase):
 
 
 class RealSenseCamera(CameraBase):
-    def __init__(self, width: int, height: int, fps: int, label: str = ""):
+    def __init__(self, width: int, height: int, label: str = ""):
         import pyrealsense2 as rs
         self.label = label or "RealSense D455"
         self._pipeline = rs.pipeline()
         config = rs.config()
-        config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
+        config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, 30)
         self._profile = self._pipeline.start(config)
-        for _ in range(10):
-            self._pipeline.wait_for_frames(timeout_ms=5000)
-        print(f"  {self.label}: {width}x{height} @ {fps}fps OK")
 
     def read(self) -> np.ndarray | None:
         try:
@@ -140,10 +139,24 @@ class RealSenseCamera(CameraBase):
             pass
 
 
-def build_camera(camera_type: str, index: int, width: int, height: int, fps: int, label: str = "") -> CameraBase:
+def build_camera(camera_type: str, index: int, width: int, height: int, label: str = "") -> CameraBase:
     if camera_type == "realsense":
-        return RealSenseCamera(width, height, fps, label)
-    return OpenCVCamera(index, width, height, fps, label)
+        return RealSenseCamera(width, height, label)
+    return OpenCVCamera(index, width, height, label)
+
+
+def measure_fps(camera: CameraBase, duration: float = 1.5, label: str = "") -> float:
+    """Measure actual camera fps by capturing for `duration` seconds."""
+    frames = 0
+    start = time.monotonic()
+    while time.monotonic() - start < duration:
+        rgb = camera.read()
+        if rgb is not None:
+            frames += 1
+    elapsed = time.monotonic() - start
+    fps = frames / elapsed
+    print(f"  {label}: measured {fps:.1f} fps ({frames} frames in {elapsed:.1f}s)")
+    return fps
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +171,7 @@ def _make_image_feat(height: int, width: int):
     }
 
 
-def create_dataset(repo_id: str, root: Path, fps: int, width: int, height: int, dual: bool):
+def create_dataset(repo_id: str, root: Path, fps: float, width: int, height: int, dual: bool):
     features = {
         "observation.state": {
             "dtype": "float32",
@@ -200,24 +213,19 @@ def record_episode(
     cameras: list[CameraBase],
     camera_keys: list[str],
     seconds: float,
-    fps: int,
 ) -> list[dict]:
-    dt = 1.0 / fps
+    """Record at camera's natural rate (no forced dt). Returns all frames."""
     frames: list[dict] = []
     start = time.monotonic()
-    next_t = start
     drop_count = 0
 
     while True:
         now = time.monotonic()
         if now - start >= seconds:
             break
-        if now < next_t:
-            time.sleep(next_t - now)
 
         state = read_state(piper)
 
-        # Read all cameras
         images = {}
         ok = True
         for cam, key in zip(cameras, camera_keys):
@@ -231,13 +239,11 @@ def record_episode(
             drop_count += 1
             if drop_count <= 5:
                 print("Warning: camera frame dropped", file=sys.stderr)
-            next_t += dt
-            continue
+            continue  # don't sleep, retry immediately
 
         frame = {"observation.state": state}
         frame.update(images)
         frames.append(frame)
-        next_t += dt
 
     if drop_count > 5:
         print(f"Warning: {drop_count} frames dropped total", file=sys.stderr)
@@ -247,7 +253,10 @@ def record_episode(
         frames[i]["action"] = frames[i + 1]["observation.state"]
     if frames:
         frames[-1]["action"] = frames[-1]["observation.state"]
-    return frames
+
+    actual_fps = len(frames) / seconds
+    print(f"  Captured {len(frames)} frames in {seconds:.1f}s = {actual_fps:.1f} actual fps")
+    return frames, actual_fps
 
 
 # ---------------------------------------------------------------------------
@@ -293,7 +302,6 @@ def main() -> int:
     # Recording
     parser.add_argument("--num-episodes", type=int, default=3)
     parser.add_argument("--episode-seconds", type=float, default=10.0)
-    parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     args = parser.parse_args()
@@ -310,22 +318,28 @@ def main() -> int:
     cameras: list[CameraBase] = []
     camera_keys: list[str] = []
 
-    print(f"Opening camera 1 (front): type={args.camera_type}, index={args.camera})...")
-    cam1 = build_camera(args.camera_type, args.camera, args.width, args.height, args.fps, "Camera front")
+    print(f"Opening camera front: type={args.camera_type}, index={args.camera})...")
+    cam1 = build_camera(args.camera_type, args.camera, args.width, args.height, "Camera front")
     cameras.append(cam1)
     camera_keys.append("observation.images.front")
 
     if dual:
-        print(f"Opening camera 2 (top): type={args.camera2_type}, index={args.camera2})...")
-        cam2 = build_camera(args.camera2_type, args.camera2, args.width, args.height, args.fps, "Camera top")
+        print(f"Opening camera top: type={args.camera2_type}, index={args.camera2})...")
+        cam2 = build_camera(args.camera2_type, args.camera2, args.width, args.height, "Camera top")
         cameras.append(cam2)
         camera_keys.append("observation.images.top")
 
+    # ----- Measure actual fps -----
+    print("\nMeasuring camera fps (1.5s warmup)...")
+    fps_values = [measure_fps(cam, label=cam.label) for cam in cameras]
+    actual_fps = min(fps_values)  # use the slower camera's fps
+    print(f"Using dataset fps = {actual_fps:.1f} (min across cameras)\n")
+
     # ----- Dataset -----
     print("Creating LeRobot dataset...")
-    dataset = create_dataset(args.repo_id, root, args.fps, args.width, args.height, dual)
+    dataset = create_dataset(args.repo_id, root, actual_fps, args.width, args.height, dual)
 
-    print(f"\nRecording {args.num_episodes} episodes ({args.episode_seconds}s each).")
+    print(f"Recording {args.num_episodes} episodes ({args.episode_seconds}s each).")
     print("For each episode: set scene, enter Piper teach mode, then press Enter.")
 
     try:
@@ -334,8 +348,8 @@ def main() -> int:
                 f"\nEpisode {episode_idx}: press Enter to start "
                 f"{args.episode_seconds:.1f}s recording..."
             )
-            frames = record_episode(piper, cameras, camera_keys, args.episode_seconds, args.fps)
-            if len(frames) < max(5, args.fps // 2):
+            frames, ep_fps = record_episode(piper, cameras, camera_keys, args.episode_seconds)
+            if len(frames) < max(5, int(actual_fps * 0.3)):
                 print(f"Episode {episode_idx} skipped, too few frames: {len(frames)}")
                 continue
 
@@ -344,7 +358,7 @@ def main() -> int:
                 dataset.add_frame(frame)
 
             dataset.save_episode()
-            print(f"Saved episode {episode_idx}: {len(frames)} frames")
+            print(f"Saved episode {episode_idx}: {len(frames)} frames @ {ep_fps:.1f} fps")
             input("Exit Piper teach mode and reset the scene, then press Enter...")
     finally:
         for cam in cameras:
