@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+"""
+Piper drag-teaching data collection script.
+
+Supports two camera types:
+  --camera-type opencv      Standard UVC cameras (Dabai DC1, webcams)
+  --camera-type realsense   Intel RealSense D400 series (D455)
+"""
 import argparse
 import math
 import subprocess
@@ -11,6 +18,10 @@ import numpy as np
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from piper_sdk import C_PiperInterface_V2, LogLevel
 
+
+# ---------------------------------------------------------------------------
+# CAN / Piper helpers
+# ---------------------------------------------------------------------------
 
 def require_can(can_name: str) -> None:
     result = subprocess.run(
@@ -59,22 +70,79 @@ def read_state(piper) -> np.ndarray:
     return np.asarray(joints_rad + [gripper_m], dtype=np.float32)
 
 
-def open_camera(index: int, width: int, height: int, fps: int):
-    cap = cv2.VideoCapture(index)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    cap.set(cv2.CAP_PROP_FPS, fps)
+# ---------------------------------------------------------------------------
+# Camera abstraction
+# ---------------------------------------------------------------------------
 
-    if not cap.isOpened():
-        raise RuntimeError(f"Failed to open camera index {index}")
+class CameraBase:
+    def read(self) -> np.ndarray | None: ...
+    def release(self): ...
 
-    ok, frame = cap.read()
-    if not ok:
-        cap.release()
-        raise RuntimeError(f"Camera index {index} opened but returned no frame")
 
-    return cap
+class OpenCVCamera(CameraBase):
+    def __init__(self, index: int, width: int, height: int, fps: int):
+        self.cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
+        if not self.cap.isOpened():
+            raise RuntimeError(f"Failed to open camera index {index}")
+        codec = cv2.VideoWriter_fourcc("M", "J", "P", "G")
+        self.cap.set(cv2.CAP_PROP_FOURCC, codec)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self.cap.set(cv2.CAP_PROP_FPS, fps)
+        ok, frame = self.cap.read()
+        if not ok:
+            self.cap.release()
+            raise RuntimeError(f"Camera index {index} opened but returned no frame")
+        self._h, self._w = frame.shape[:2]
+        print(f"  OpenCV camera {index}: {self._w}x{self._h} OK")
 
+    def read(self) -> np.ndarray | None:
+        ok, bgr = self.cap.read()
+        if not ok:
+            return None
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    def release(self):
+        self.cap.release()
+
+
+class RealSenseCamera(CameraBase):
+    def __init__(self, width: int, height: int, fps: int):
+        import pyrealsense2 as rs
+        self._pipeline = rs.pipeline()
+        config = rs.config()
+        config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
+        self._profile = self._pipeline.start(config)
+        for _ in range(10):
+            self._pipeline.wait_for_frames(timeout_ms=5000)
+        print(f"  RealSense D455: {width}x{height} @ {fps}fps OK")
+
+    def read(self) -> np.ndarray | None:
+        try:
+            frames = self._pipeline.wait_for_frames(timeout_ms=5000)
+            color = frames.get_color_frame()
+            if color is None:
+                return None
+            return cv2.cvtColor(np.asanyarray(color.get_data()), cv2.COLOR_BGR2RGB)
+        except Exception:
+            return None
+
+    def release(self):
+        try:
+            self._pipeline.stop()
+        except Exception:
+            pass
+
+
+def open_camera(camera_type: str, index: int, width: int, height: int, fps: int) -> CameraBase:
+    if camera_type == "realsense":
+        return RealSenseCamera(width, height, fps)
+    return OpenCVCamera(index, width, height, fps)
+
+
+# ---------------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------------
 
 def create_dataset(repo_id: str, root: Path, fps: int, width: int, height: int):
     return LeRobotDataset.create(
@@ -88,26 +156,16 @@ def create_dataset(repo_id: str, root: Path, fps: int, width: int, height: int):
                 "dtype": "float32",
                 "shape": (7,),
                 "names": [
-                    "joint_1_rad",
-                    "joint_2_rad",
-                    "joint_3_rad",
-                    "joint_4_rad",
-                    "joint_5_rad",
-                    "joint_6_rad",
-                    "gripper_m",
+                    "joint_1_rad", "joint_2_rad", "joint_3_rad",
+                    "joint_4_rad", "joint_5_rad", "joint_6_rad", "gripper_m",
                 ],
             },
             "action": {
                 "dtype": "float32",
                 "shape": (7,),
                 "names": [
-                    "joint_1_rad",
-                    "joint_2_rad",
-                    "joint_3_rad",
-                    "joint_4_rad",
-                    "joint_5_rad",
-                    "joint_6_rad",
-                    "gripper_m",
+                    "joint_1_rad", "joint_2_rad", "joint_3_rad",
+                    "joint_4_rad", "joint_5_rad", "joint_6_rad", "gripper_m",
                 ],
             },
             "observation.images.front": {
@@ -119,7 +177,11 @@ def create_dataset(repo_id: str, root: Path, fps: int, width: int, height: int):
     )
 
 
-def record_episode(piper, cap, seconds: float, fps: int) -> list[dict]:
+# ---------------------------------------------------------------------------
+# Episode recording
+# ---------------------------------------------------------------------------
+
+def record_episode(piper, camera: CameraBase, seconds: float, fps: int) -> list[dict]:
     dt = 1.0 / fps
     frames: list[dict] = []
     start = time.monotonic()
@@ -133,79 +195,49 @@ def record_episode(piper, cap, seconds: float, fps: int) -> list[dict]:
             time.sleep(next_t - now)
 
         state = read_state(piper)
-        ok, bgr = cap.read()
-        if not ok:
+        rgb = camera.read()
+        if rgb is None:
             print("Warning: camera frame dropped", file=sys.stderr)
             next_t += dt
             continue
 
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        frames.append(
-            {
-                "observation.state": state,
-                "observation.images.front": rgb,
-            }
-        )
+        frames.append({
+            "observation.state": state,
+            "observation.images.front": rgb,
+        })
         next_t += dt
 
     for i in range(len(frames) - 1):
         frames[i]["action"] = frames[i + 1]["observation.state"]
     if frames:
         frames[-1]["action"] = frames[-1]["observation.state"]
-
     return frames
 
 
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--can", default="can0")
-    parser.add_argument("--camera", type=int, default=0)
+    parser = argparse.ArgumentParser(
+        description="Piper drag-teaching data collection (LeRobot format)"
+    )
+    parser.add_argument("--can", default="can0", help="CAN interface name")
+    parser.add_argument(
+        "--camera-type", default="opencv", choices=["opencv", "realsense"],
+        help="Camera backend (opencv=UVC webcam, realsense=Intel D400)",
+    )
+    parser.add_argument(
+        "--camera", type=int, default=0,
+        help="Camera index (only used for --camera-type opencv)",
+    )
     parser.add_argument("--repo-id", default="local/piper_drag_push_cube")
-    parser.add_argument("--root", default="/home/33/piper_lerobot_drag/data/piper_drag_push_cube")
+    parser.add_argument(
+        "--root",
+        default="/home/33/piper_lerobot_drag/data/piper_drag_push_cube",
+    )
     parser.add_argument("--task", default="push the cube to the target")
     parser.add_argument("--num-episodes", type=int, default=3)
     parser.add_argument("--episode-seconds", type=float, default=10.0)
     parser.add_argument("--fps", type=int, default=30)
-    parser.add_argument("--width", type=int, default=640)
-    parser.add_argument("--height", type=int, default=480)
-    args = parser.parse_args()
-
-    root = Path(args.root).expanduser()
-    root.parent.mkdir(parents=True, exist_ok=True)
-
-    piper = build_piper(args.can)
-    cap = open_camera(args.camera, args.width, args.height, args.fps)
-    dataset = create_dataset(args.repo_id, root, args.fps, args.width, args.height)
-
-    print("Recording Piper drag-teaching episodes.")
-    print("For each episode: set scene, enter Piper teach mode, then press Enter here.")
-
-    try:
-        for episode_idx in range(args.num_episodes):
-            input(f"Episode {episode_idx}: press Enter to start {args.episode_seconds:.1f}s recording...")
-            frames = record_episode(piper, cap, args.episode_seconds, args.fps)
-            if len(frames) < max(5, args.fps // 2):
-                print(f"Episode {episode_idx} skipped, too few frames: {len(frames)}")
-                continue
-
-            for frame in frames:
-                frame["task"] = args.task
-                dataset.add_frame(frame)
-
-            dataset.save_episode()
-            print(f"Saved episode {episode_idx}: {len(frames)} frames")
-            input("Exit Piper teach mode and reset the scene, then press Enter...")
-    finally:
-        cap.release()
-        try:
-            piper.DisconnectPort()
-        except Exception:
-            pass
-        dataset.finalize()
-
-    print(f"Dataset saved to: {root}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    parser.add_a
