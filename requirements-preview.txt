@@ -1,0 +1,5 @@
+# Optional dependencies for --preview mode.
+#
+# LeRobot installs opencv-python-headless by default. The realtime preview
+# window needs OpenCV highgui, so use opencv-python in the collection venv.
+opencv-python==4.13.0.92

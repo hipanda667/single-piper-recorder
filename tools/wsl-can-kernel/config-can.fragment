@@ -1,0 +1,15 @@
+# SocketCAN core
+CONFIG_CAN=y
+CONFIG_CAN_RAW=y
+CONFIG_CAN_DEV=y
+
+# Common USB-CAN adapters
+CONFIG_CAN_GS_USB=y
+CONFIG_CAN_SLCAN=y
+
+# USB/IP support required for forwarding USB devices from Windows into WSL2.
+CONFIG_USB=y
+CONFIG_USB_COMMON=y
+CONFIG_USBIP_CORE=y
+CONFIG_USBIP_VHCI_HCD=y
+

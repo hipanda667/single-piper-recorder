@@ -1,0 +1,6 @@
+[wsl2]
+# Replace this path with the Windows path printed by build_wsl_can_kernel.sh.
+# Example:
+# kernel=C:\\Users\\Alice\\wsl-kernels\\bzImage-can
+kernel=C:\\Users\\<WindowsUser>\\wsl-kernels\\bzImage-can
+

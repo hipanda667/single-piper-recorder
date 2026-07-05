@@ -1,0 +1,9 @@
+lerobot==0.4.4
+piper-sdk==0.6.1
+numpy>=2.2,<3
+pandas>=2.3,<3
+pyarrow>=24,<25
+opencv-python==4.13.0.92
+pillow>=12,<13
+av>=15,<16
+

@@ -3,6 +3,12 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
 
 # Virtual environment
 .venv/
@@ -15,6 +21,16 @@ logs/
 *.pid
 *.log
 
+# Local WSL kernel build outputs
+wsl-kernels/
+tools/wsl-can-kernel/out/
+tools/wsl-can-kernel/logs/
+
 # OS
 .DS_Store
 Thumbs.db
+
+# Local editor files
+.idea/
+.vscode/
+*.swp
