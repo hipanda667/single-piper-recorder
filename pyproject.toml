@@ -42,8 +42,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/piper-recorder/single-piper-recorder"
-Issues = "https://github.com/piper-recorder/single-piper-recorder/issues"
+Homepage = "https://github.com/hipanda667/single-piper-recorder"
+Issues = "https://github.com/hipanda667/single-piper-recorder/issues"
 
 [project.scripts]
 piper-drag-record = "scripts.record_drag_lerobot:main"

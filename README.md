@@ -1,90 +1,85 @@
 # Single Piper Recorder
 
-Piper 拖拽示教数据采集项目，输出标准 LeRobot dataset。目标是让别人 clone 项目后，按文档配置硬件和环境，即可复现采集、验证和可视化流程。
+> A reproducible Piper-to-LeRobot recording toolkit for drag teaching, dual-camera capture, live preview, dataset validation, episode visualization, and WSL2 SocketCAN bring-up.
 
-## 功能
+<p align="center">
+  <img src="docs/assets/single-piper-recorder-hero.png" alt="Single Piper Recorder hero image" width="100%">
+</p>
 
-- Piper 状态读取：6 个关节弧度 + 夹爪位置，统一为 7 维 state。
-- Action 定义：`next_qpos`，即 `action_t = state_{t+1}`，最后一帧使用自身 state。
-- LeRobot 数据集写入：`observation.state`、`action`、`observation.images.front`、可选 `observation.images.top`。
-- 摄像头后端：OpenCV V4L2、FFmpeg rawvideo、Intel RealSense。
-- 双摄实时预览：显示正面/顶部画面、中文状态、帧数、FPS、保存目录。
-- 连续采集：每条 episode 前按一次 Enter，录完自动保存并进入下一条。
-- 数据集自检：检查 FPS、丢帧、维度、视频 key、时间戳对齐、关节范围、LeRobot schema。
-- Episode 可视化：视频抽帧、joint 曲线、gripper 曲线、action/state 对齐图。
+<p align="center">
+  <a href="docs/README.zh-CN.md">中文文档</a> |
+  <a href="https://syl.moe5200.com/">Personal Website</a> |
+  <a href="https://www.xiaohongshu.com/user/profile/684a5080000000001d00b030">Xiaohongshu</a>
+</p>
 
-## 项目结构
+<p align="center">
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.10-blue">
+  <img alt="LeRobot" src="https://img.shields.io/badge/LeRobot-0.4.4-orange">
+  <img alt="Platform" src="https://img.shields.io/badge/Platform-WSL2%20%7C%20Linux-lightgrey">
+  <img alt="CAN" src="https://img.shields.io/badge/CAN-SocketCAN-green">
+  <img alt="License" src="https://img.shields.io/badge/License-MIT-black">
+</p>
 
-```text
-piper_lerobot_drag/
-├── single_piper_recorder/
-│   ├── dataset_tools.py          # 数据集读取、统计、自检核心逻辑
-│   ├── validate_dataset.py       # python -m single_piper_recorder.validate_dataset
-│   ├── visualize_episode.py      # python -m single_piper_recorder.visualize_episode
-│   └── self_check.py             # 环境自检
-├── scripts/
-│   ├── record_drag_lerobot.py    # 主采集脚本
-│   ├── start_can.sh              # CAN 启动脚本
-│   ├── test_camera.py            # 摄像头测试
-│   ├── test_read_piper.py        # Piper 状态读取测试
-│   └── test_lerobot_dummy.py     # LeRobot 写入测试
-├── tools/
-│   └── wsl-can-kernel/           # WSL2 SocketCAN 内核构建、配置、自检
-├── tests/                        # 自动化测试
-├── requirements.txt              # 核心 Python 依赖
-├── requirements-preview.txt      # 预览窗口 OpenCV GUI 依赖覆盖
-├── pyproject.toml                # 可编辑安装和命令行入口
-├── LICENSE
-└── README.md
-```
+## Overview
 
-`data/`、`logs/`、`.venv/` 已在 `.gitignore` 中忽略。开源仓库不要提交采集数据和本机虚拟环境。
+Single Piper Recorder is an open-source data collection pipeline for building LeRobot-compatible datasets with a Piper robot arm. It focuses on the practical details that usually block reproducible robot data collection:
 
-## 硬件基线
+- Piper joint-state reading through SocketCAN.
+- Drag-teaching episode recording with `action_t = state_{t+1}` (`next_qpos`).
+- Dual-camera capture from FFmpeg/OpenCV and Intel RealSense sources.
+- Optional live preview window for two camera streams.
+- Continuous episode collection: press Enter once, record, save, and move to the next episode.
+- Dataset quality checks for FPS, dropped frames, state/action dimensions, image keys, timestamp alignment, joint ranges, gripper ranges, and LeRobot schema compatibility.
+- Episode visualization for videos, joint curves, gripper curves, and action/state alignment.
+- A dedicated WSL2 SocketCAN kernel toolkit for USB-CAN adapters under WSL.
 
-当前项目验证过的组合：
+The goal is simple: clone the repository, wire the same hardware class, run the checks, and collect a dataset that another lab can inspect and reuse.
 
-- 系统：WSL2 + Ubuntu 22.04
-- Python：3.10
-- 机械臂：Piper
-- CAN：`can0`，bitrate `1000000`；WSL2 如无 CAN 支持，先配置 `tools/wsl-can-kernel/`
-- 正面相机：Dabai DC1，常见为 `/dev/video7`，推荐 `--camera-type ffmpeg --camera 7`
-- 顶部相机：Intel RealSense D455，推荐 `--camera2-type realsense`
+## Contents
 
-USB 重连后 `/dev/videoN` 可能变化，正式采集前以 `v4l2-ctl --list-devices` 为准。
+- [Hardware Baseline](#hardware-baseline)
+- [Installation](#installation)
+- [WSL2 SocketCAN Support](#wsl2-socketcan-support)
+- [Quick Checks](#quick-checks)
+- [Record Data](#record-data)
+- [Validate a Dataset](#validate-a-dataset)
+- [Visualize an Episode](#visualize-an-episode)
+- [Repository Layout](#repository-layout)
+- [Dataset Schema](#dataset-schema)
+- [Troubleshooting](#troubleshooting)
+- [Development](#development)
+- [License](#license)
 
-## WSL CAN 内核适配
+## Hardware Baseline
 
-WSL2 默认内核不一定启用 SocketCAN 和 USB-CAN 驱动。若 `ip link` 看不到 `can0`，或 USB-CAN attach 到 WSL 后没有 CAN 网络接口，先进入独立工具目录：
+This repository has been developed around the following setup:
 
-```bash
-cd tools/wsl-can-kernel
-```
+| Component | Recommended setup |
+| --- | --- |
+| Host | WSL2 + Ubuntu 22.04 or native Linux |
+| Python | 3.10 |
+| Robot | Piper arm |
+| CAN | `can0`, 1 Mbps bitrate, SocketCAN interface |
+| Front camera | USB camera such as Dabai DC1, usually exposed as `/dev/video7` |
+| Top camera | Intel RealSense D455 |
+| Dataset format | LeRobot dataset |
 
-完整流程见：
-
-```text
-tools/wsl-can-kernel/README.md
-```
-
-该目录提供：
-
-- `build_wsl_can_kernel.sh`：构建启用 `CONFIG_CAN_RAW=y`、`CONFIG_CAN_GS_USB=y`、`CONFIG_USBIP_VHCI_HCD=y` 的 WSL2 内核。
-- `build_wsl_can_kernel_async.sh`：后台构建并写日志。
-- `wslconfig.example`：Windows `%USERPROFILE%\.wslconfig` 模板。
-- `attach_usb_can.example.ps1`：Windows `usbipd` attach 示例。
-- `self_check_wsl_can.sh`：配置成功自检脚本。
-
-## 从零安装
-
-### 1. 克隆项目
+USB camera indices can change after reconnecting devices. Always confirm them before a recording session:
 
 ```bash
-git clone <your-repo-url> piper_lerobot_drag
-cd piper_lerobot_drag
+v4l2-ctl --list-devices
 ```
 
-### 2. 安装系统依赖
+## Installation
+
+Clone the project:
+
+```bash
+git clone https://github.com/hipanda667/single-piper-recorder.git
+cd single-piper-recorder
+```
+
+Install system packages:
 
 ```bash
 sudo apt update
@@ -94,9 +89,7 @@ sudo apt install -y \
   libgl1 libglib2.0-0
 ```
 
-RealSense 用户还需要安装 Intel RealSense runtime/udev 规则，并在 Python 环境中安装 `pyrealsense2`。如果不用 RealSense，可以跳过。
-
-### 3. 创建 Python 环境
+Create a Python environment:
 
 ```bash
 python3.10 -m venv .venv
@@ -105,62 +98,71 @@ python -m pip install --upgrade pip
 python -m pip install -e .
 ```
 
-如果要使用 `--preview` 弹出 OpenCV 窗口，确保当前环境使用 GUI 版 OpenCV：
-
-```bash
-python -m pip uninstall -y opencv-python-headless
-python -m pip install --force-reinstall -r requirements-preview.txt
-```
-
-RealSense 可选依赖：
+For RealSense support:
 
 ```bash
 python -m pip install -e ".[realsense]"
 ```
 
-### 4. 环境自检
+If OpenCV GUI preview is not available in your environment, install the preview dependency override:
 
 ```bash
-piper-self-check --can can0 --require-preview
+python -m pip install -r requirements-preview.txt
 ```
 
-如果只做无预览采集，可以去掉 `--require-preview`。
+## WSL2 SocketCAN Support
 
-## 硬件验证
-
-### CAN
+WSL2 kernels do not always ship with the CAN and USB-CAN options required by SocketCAN. This repository includes a dedicated bring-up toolkit:
 
 ```bash
-bash scripts/start_can.sh can0 1000000
-ip -details link show can0
-python scripts/test_read_piper.py --can can0 --seconds 10
+cd tools/wsl-can-kernel
 ```
 
-### 摄像头
+It provides:
 
-列出摄像头：
+- `build_wsl_can_kernel.sh`: builds a WSL2 kernel with CAN, CAN raw sockets, gs_usb, and usbip support.
+- `build_wsl_can_kernel_async.sh`: runs the kernel build in the background and writes logs.
+- `wslconfig.example`: Windows `%USERPROFILE%\.wslconfig` template.
+- `attach_usb_can.example.ps1`: example `usbipd` attach workflow for Windows.
+- `self_check_wsl_can.sh`: verifies that the configured WSL environment can see and use `can0`.
+
+Run the self-check after kernel configuration and USB-CAN attach:
 
 ```bash
-v4l2-ctl --list-devices
+bash tools/wsl-can-kernel/self_check_wsl_can.sh
 ```
 
-测试 RealSense：
+## Quick Checks
+
+Check the Python package and environment:
 
 ```bash
-python scripts/test_camera.py --camera-type realsense --seconds 3 --out data/test_realsense.jpg
+piper-self-check
 ```
 
-测试 Dabai DC1 / UVC 相机：
+Check CAN:
 
 ```bash
-ffmpeg -hide_banner -loglevel error \
-  -f v4l2 -input_format mjpeg -video_size 640x480 \
-  -i /dev/video7 -frames:v 1 -f null -
+ip link show can0
+candump can0
 ```
 
-## 正式采集
+Check the Piper state reader:
 
-推荐命令：双摄 + 实时预览 + H.264 视频 + 时间日志。
+```bash
+python scripts/test_read_piper.py --can can0
+```
+
+Check cameras:
+
+```bash
+python scripts/test_camera.py --camera-type ffmpeg --camera 7 --width 640 --height 480
+python scripts/test_camera.py --camera-type realsense --camera 0 --width 640 --height 480
+```
+
+## Record Data
+
+Recommended command for continuous dual-camera drag-teaching collection:
 
 ```bash
 cd ~/piper_lerobot_drag
@@ -168,169 +170,193 @@ cd ~/piper_lerobot_drag
 
 RUN_ID="$(date +%Y%m%d_%H%M%S)_$RANDOM"
 REPO_ID="local/piper_drag_${RUN_ID}"
-SAVE_DIR="$HOME/piper_lerobot_drag/data"
+ROOT="$HOME/piper_lerobot_drag/data/piper_drag_${RUN_ID}"
 
-piper-drag-record \
+python scripts/record_drag_lerobot.py \
   --can can0 \
   --camera-type ffmpeg --camera 7 \
   --camera2-type realsense \
   --repo-id "$REPO_ID" \
-  --save-dir "$SAVE_DIR" \
+  --root "$ROOT" \
   --task "piper drag teaching" \
   --num-episodes 10 \
   --episode-seconds 10 \
   --width 640 --height 480 \
   --preview \
-  --vcodec h264 \
   --time-log
 ```
 
-保存位置：
-
-```text
-$SAVE_DIR/piper_drag_${RUN_ID}
-```
-
-采集流程：
-
-1. 脚本连接 Piper、打开摄像头并测量实际 FPS。
-2. 预览窗口显示双摄画面和中文状态。
-3. 每条 episode 前整理场景，切到拖拽示教模式。
-4. 焦点在终端时按 Enter 或输入 `s`；焦点在预览窗口时按 Enter、空格或 `s`。
-5. 录制结束后自动保存视频和 parquet，并进入下一条等待。
-6. 预览窗口按 `q` 或 `ESC` 可退出。
-
-无预览采集时去掉 `--preview` 即可。
-
-## 数据集验证
-
-采集完成后先跑：
+After editable installation, the same recorder is also available as a console command:
 
 ```bash
-piper-validate-dataset "$SAVE_DIR/piper_drag_${RUN_ID}"
+piper-drag-record \
+  --can can0 \
+  --camera-type ffmpeg --camera 7 \
+  --camera2-type realsense \
+  --repo-id "$REPO_ID" \
+  --root "$ROOT" \
+  --task "piper drag teaching" \
+  --num-episodes 10 \
+  --episode-seconds 10 \
+  --width 640 --height 480 \
+  --preview \
+  --time-log
 ```
 
-等价命令：
+Useful recording flags:
+
+| Flag | Purpose |
+| --- | --- |
+| `--preview` | Open a live preview window for camera streams. |
+| `--time-log` | Print elapsed seconds through the recording and saving flow. |
+| `--start-countdown 5` | Auto-start after 5 seconds if no key event is received. Omit it to wait indefinitely. |
+| `--save-dir <path>` | Save generated datasets under a chosen parent directory. |
+| `--num-episodes N` | Collect multiple episodes in one run. |
+| `--episode-seconds S` | Set the target duration for each episode. |
+
+During collection, the terminal and preview window show the current state: waiting, recording, saving, saved, and next episode. With preview enabled, the camera window stays open across episodes.
+
+## Validate a Dataset
+
+Robot datasets are hard to trust if users only know that the script finished. Validate the output immediately:
 
 ```bash
-python -m single_piper_recorder.validate_dataset "$SAVE_DIR/piper_drag_${RUN_ID}"
+python -m single_piper_recorder.validate_dataset ./data/demo_task
 ```
 
-示例输出：
+or through the installed command:
+
+```bash
+piper-validate-dataset ./data/demo_task
+```
+
+Example output:
 
 ```text
-Dataset: piper_drag_20260703_174015_2388
-Episodes: 7
-FPS target: 26
-FPS actual mean: 26.00
-Dropped frames: 0
+Dataset: demo_task
+Episodes: 10
+FPS target: 20
+FPS actual mean: 19.83
+Dropped frames: 3
 State dim: 7
 Action dim: 7
 Image keys:
   observation.images.front: 640x480
   observation.images.top: 640x480
 Timestamp alignment:
-  max camera-state delay: 0 ms
+  max camera-state delay: 23 ms
 Action definition: next_qpos
 Joint range check: passed
 Gripper range check: passed
 LeRobot schema check: passed
 ```
 
-如果 schema、维度或范围检查失败，命令会返回非零退出码，适合放到 CI 或采集后自动检查脚本中。
+## Visualize an Episode
 
-## Episode 可视化
-
-打开窗口：
+Open an interactive episode viewer:
 
 ```bash
-piper-visualize-episode "$SAVE_DIR/piper_drag_${RUN_ID}" --episode 0
+python -m single_piper_recorder.visualize_episode ./data/demo_task --episode 0
 ```
 
-无图形环境只保存 PNG：
+Export a static figure without opening a GUI window:
 
 ```bash
-piper-visualize-episode "$SAVE_DIR/piper_drag_${RUN_ID}" \
-  --episode 0 \
-  --output /tmp/piper_episode0.png \
-  --no-show
+piper-visualize-episode ./data/demo_task --episode 0 --output episode_000.png --no-show
 ```
 
-可视化内容：
+The visualization includes:
 
-- 图像视频抽帧
-- joint 曲线
-- gripper 曲线
-- `action_t` 与 `state_{t+1}` 对齐误差
-- `action_t` 与 `state_t` 对比误差
+- sampled camera frames,
+- joint position curves,
+- gripper curve,
+- action/state alignment plot.
 
-## 常见问题
+## Repository Layout
 
-### `--preview` 无法打开窗口
-
-检查：
-
-```bash
-piper-self-check --require-preview
+```text
+single-piper-recorder/
+|-- single_piper_recorder/
+|   |-- dataset_tools.py
+|   |-- self_check.py
+|   |-- validate_dataset.py
+|   `-- visualize_episode.py
+|-- scripts/
+|   |-- record_drag_lerobot.py
+|   |-- start_can.sh
+|   |-- test_camera.py
+|   |-- test_lerobot_dummy.py
+|   `-- test_read_piper.py
+|-- tools/
+|   `-- wsl-can-kernel/
+|-- tests/
+|-- docs/
+|   |-- README.zh-CN.md
+|   `-- assets/
+|-- requirements.txt
+|-- requirements-preview.txt
+|-- pyproject.toml
+|-- LICENSE
+`-- README.md
 ```
 
-常见原因：
+`data/`, `logs/`, `.venv/`, and generated build artifacts are intentionally ignored by Git.
 
-- WSL 没有 WSLg/X11 图形显示。
-- 当前环境装的是 `opencv-python-headless`。
-- Qt 字体目录不可用。脚本会自动尝试 `/usr/share/fonts/truetype/dejavu` 和 Windows 字体目录。
+## Dataset Schema
 
-### 终端 Enter 没反应
+The recorder writes a LeRobot dataset with:
 
-当前版本在等待阶段会在主循环中非阻塞轮询 stdin。建议：
+| Key | Meaning |
+| --- | --- |
+| `observation.state` | Piper joint state plus gripper position, shape `[7]`. |
+| `action` | `next_qpos`, shape `[7]`. |
+| `observation.images.front` | Front RGB camera frame. |
+| `observation.images.top` | Optional top RGB camera frame. |
+| `timestamp` | LeRobot frame timestamp. |
+| `episode_index` | Episode id. |
+| `frame_index` | Frame id within an episode. |
 
-- 确保重新启动的是最新进程。
-- 终端焦点下按 Enter 或输入 `s` 后回车。
-- 如果焦点在预览窗口，按 Enter、空格或 `s`。
+Action definition:
 
-### 只显示一个摄像头
-
-预览窗口会固定显示双摄面板；某一路暂时没有帧时会显示占位。若长期占位：
-
-```bash
-v4l2-ctl --list-devices
-python scripts/test_camera.py --camera-type realsense --seconds 3
-ffmpeg -hide_banner -loglevel error \
-  -f v4l2 -input_format mjpeg -video_size 640x480 \
-  -i /dev/video7 -frames:v 1 -f null -
+```text
+action_t = state_{t+1}
+action_last = state_last
 ```
 
-### Dabai DC1 OpenCV 超时
+This makes the dataset compatible with next-state imitation learning pipelines.
 
-优先使用 FFmpeg 后端：
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| `can0` is missing | Run the WSL CAN self-check and confirm USB-CAN attach through `usbipd`. |
+| `candump can0` is silent | Check bitrate, wiring, adapter driver, and Piper power state. |
+| Camera opens but FPS is unstable | Lower resolution, close other camera clients, or switch camera backend. |
+| Preview window does not react to Enter | Keep terminal focus and press Enter or type `s`; with preview focus, press Enter, Space, or `s`. |
+| Dataset root already exists | Use a fresh `RUN_ID`, a new `--root`, or `--save-dir`. |
+| Video encoding logs are too verbose | The recorder suppresses encoder parameter spam by default; update FFmpeg/OpenCV if backend behavior differs. |
+
+## Development
+
+Run tests:
 
 ```bash
---camera-type ffmpeg --camera 7
-```
-
-### RealSense device busy
-
-通常是 ROS2、realsense-viewer 或旧进程占用。停止相关进程后重新运行采集脚本。
-
-### 数据目录已存在
-
-脚本会自动追加 `_01`、`_02` 等后缀，避免覆盖已有数据。
-
-## 开发验证
-
-```bash
-. .venv/bin/activate
 python -m unittest discover -s tests
-python -m py_compile scripts/record_drag_lerobot.py single_piper_recorder/*.py
-piper-self-check --can can0
 ```
 
-真实样本验证示例：
+Compile Python entry points:
 
 ```bash
-python -m single_piper_recorder.validate_dataset data/piper_drag_20260703_174015_2388
-python -m single_piper_recorder.visualize_episode data/piper_drag_20260703_174015_2388 \
-  --episode 0 \
-  --output /tmp/piper_episode0.png \
-  --no-show
+python -m py_compile \
+  scripts/record_drag_lerobot.py \
+  single_piper_recorder/*.py \
+  scripts/*.py
 ```
+
+## Acknowledgements
+
+This project is built around the LeRobot dataset ecosystem, Piper robot arm workflows, SocketCAN, and the WSL2 kernel tooling needed to make CAN communication practical on Windows-hosted robot workstations.
+
+## License
+
+This project is released under the MIT License. See [LICENSE](LICENSE).
